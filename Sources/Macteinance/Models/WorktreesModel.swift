@@ -16,6 +16,7 @@ final class WorktreesModel {
 
     private static let rootsKey = "worktrees.roots"
     private static let maximumMeasurers = 2
+    private static let maximumRemovers = 8
 
     private(set) var repositories: [GitRepository] = []
     private(set) var statuses: [String: WorktreeStatus] = [:]
@@ -23,26 +24,35 @@ final class WorktreesModel {
     private(set) var isScanning = false
     private(set) var isDeleting = false
     private(set) var hasScanned = false
-    private(set) var deletingPath: String?
+    private(set) var deleting: Set<String> = []
+    private(set) var deletionsFinished = 0
+    private(set) var deletionsTotal = 0
     private(set) var failures: [WorktreeRemoval] = []
     private(set) var lastRemovedCount: Int?
+    private(set) var freeing = 0
+    private(set) var freeingFailures: [String] = []
     private(set) var roots: [URL]
     var selection: Set<String> = []
     var sortOrder: SortOrder = .name
 
     @ObservationIgnored var onDiskChanged: (([String]) -> Void)?
+    @ObservationIgnored var onSpaceFreed: (() -> Void)?
     @ObservationIgnored var knownSize: ((String) -> KnownSize)?
     @ObservationIgnored private var unmeasured: [String] = []
     @ObservationIgnored private var measuring: Set<String> = []
     @ObservationIgnored private var measurers = 0
     @ObservationIgnored private var measuresMissingSizes = false
     @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var isFreeing = false
+    @ObservationIgnored private var unremovable: Set<String> = []
+    let staging: StagedRemovals
     private let home: URL
     private let measure: @Sendable (URL) async -> Int64
 
     init(home: URL, measure: @escaping @Sendable (URL) async -> Int64 = { await DiskScanner.measure($0).size }) {
         self.home = home
         self.measure = measure
+        staging = StagedRemovals(home: home)
         let stored = UserDefaults.standard.stringArray(forKey: Self.rootsKey) ?? []
         roots = stored.isEmpty ? [home] : stored.map { URL(fileURLWithPath: $0) }
     }
@@ -187,39 +197,84 @@ final class WorktreesModel {
 
     func delete(_ worktrees: [Worktree], force: Bool) {
         guard !isBusy, !worktrees.isEmpty else { return }
-        isDeleting = true
-        failures = []
-        lastRemovedCount = nil
         let owners = Dictionary(
             repositories.flatMap { repository in repository.linked.map { ($0.path, repository) } },
             uniquingKeysWith: { first, _ in first }
         )
+        let targets = worktrees.compactMap { worktree in owners[worktree.path].map { (worktree, $0) } }
+        isDeleting = true
+        failures = []
+        lastRemovedCount = nil
+        deletionsFinished = 0
+        deletionsTotal = targets.count
+        let staging = staging
         Task {
-            var removed: [String] = []
-            var failed: [WorktreeRemoval] = []
-            for worktree in worktrees {
-                guard let repository = owners[worktree.path] else { continue }
-                deletingPath = worktree.path
-                let removal = await GitWorktrees.remove(worktree, from: repository, force: force)
-                if removal.succeeded {
-                    removed.append(worktree.path)
-                    selection.remove(worktree.path)
-                } else {
-                    failed.append(removal)
-                }
+            let removals = await concurrentMap(targets, limit: Self.maximumRemovers) { target in
+                await self.began(target.0)
+                let removal = await GitWorktrees.remove(target.0, from: target.1, force: force, staging: staging)
+                await self.finished(removal)
+                return removal
             }
-            deletingPath = nil
+            let removed = removals.filter(\.succeeded).map(\.worktree.path)
             isDeleting = false
-            failures = failed
+            failures = removals.filter { !$0.succeeded }
             lastRemovedCount = removed.count
             onDiskChanged?(removed)
             scan()
+            freeSpace()
+        }
+    }
+
+    func freeSpace() {
+        freeing = stagedFolders().count
+        guard !isFreeing, freeing > 0 else { return }
+        isFreeing = true
+        let staging = staging
+        Task {
+            while case let folders = stagedFolders(), !folders.isEmpty {
+                _ = await concurrentMap(folders, limit: Self.maximumRemovers) { folder in
+                    let error = await staging.purge(folder)
+                    await self.freed(folder, error: error)
+                }
+            }
+            isFreeing = false
         }
     }
 
     func dismissResult() {
         failures = []
         lastRemovedCount = nil
+    }
+
+    func dismissFreeingFailures() {
+        freeingFailures = []
+    }
+
+    func revealStagedFolders() {
+        NSWorkspace.shared.activateFileViewerSelecting(staging.pending())
+    }
+
+    private func began(_ worktree: Worktree) {
+        deleting.insert(worktree.path)
+    }
+
+    private func finished(_ removal: WorktreeRemoval) {
+        deleting.remove(removal.worktree.path)
+        deletionsFinished += 1
+        if removal.succeeded { selection.remove(removal.worktree.path) }
+    }
+
+    private func stagedFolders() -> [URL] {
+        staging.pending().filter { !unremovable.contains($0.path) }
+    }
+
+    private func freed(_ folder: URL, error: String?) {
+        if let error {
+            unremovable.insert(folder.path)
+            freeingFailures.append(error)
+        }
+        freeing = stagedFolders().count
+        onSpaceFreed?()
     }
 
     private func setRoots(_ updated: [URL]) {

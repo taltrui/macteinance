@@ -225,20 +225,114 @@ public enum GitWorktrees {
         _ worktree: Worktree,
         from repository: GitRepository,
         force: Bool,
+        staging: StagedRemovals? = nil,
         environment: ToolEnvironment = .shared
     ) async -> WorktreeRemoval {
         guard !worktree.isMain else {
             return WorktreeRemoval(worktree: worktree, error: "The main working tree cannot be removed")
         }
-        var arguments = ["-C", repository.root, "worktree", "remove"]
-        if force { arguments.append("--force") }
-        if force, worktree.isLocked { arguments.append("--force") }
-        arguments.append(worktree.path)
+        let forceFlags = force ? Array(repeating: "--force", count: worktree.isLocked ? 2 : 1) : []
+        let staging = await detachable(worktree, into: staging, force: force, environment: environment)
+        return await RepositoryQueue.shared.exclusively(repository.root) {
+            if let staging {
+                let detached = await detach(
+                    worktree,
+                    from: repository,
+                    forceFlags: forceFlags,
+                    into: staging,
+                    environment: environment
+                )
+                if let detached { return detached }
+            }
+            return await removal(
+                of: worktree,
+                ["-C", repository.root, "worktree", "remove"] + forceFlags + [worktree.path],
+                environment: environment
+            )
+        }
+    }
+
+    private static func detachable(
+        _ worktree: Worktree,
+        into staging: StagedRemovals?,
+        force: Bool,
+        environment: ToolEnvironment
+    ) async -> StagedRemovals? {
+        guard let staging, !worktree.isPrunable else { return nil }
+        if force { return staging }
+        let status = try? await environment.run(
+            "git",
+            ["-C", worktree.path, "status", "--porcelain", "--ignore-submodules=none"],
+            timeout: 300
+        )
+        guard let status, status.succeeded, status.stdout.isEmpty else { return nil }
+        return staging
+    }
+
+    private static func detach(
+        _ worktree: Worktree,
+        from repository: GitRepository,
+        forceFlags: [String],
+        into staging: StagedRemovals,
+        environment: ToolEnvironment
+    ) async -> WorktreeRemoval? {
+        guard
+            let slot = try? staging.reserve(),
+            let moved = try? await environment.run(
+                "git",
+                ["-C", repository.root, "worktree", "move"] + forceFlags + [worktree.path, slot.path],
+                timeout: 120
+            ),
+            moved.succeeded
+        else { return nil }
+        try? staging.detach(slot)
+        return await removal(
+            of: worktree,
+            ["-C", repository.root, "worktree", "remove", "--force", "--force", slot.path],
+            environment: environment
+        )
+    }
+
+    private static func removal(
+        of worktree: Worktree,
+        _ arguments: [String],
+        environment: ToolEnvironment
+    ) async -> WorktreeRemoval {
         do {
             let result = try await environment.run("git", arguments, timeout: 900)
             return WorktreeRemoval(worktree: worktree, error: result.succeeded ? nil : result.failureMessage)
         } catch {
             return WorktreeRemoval(worktree: worktree, error: error.localizedDescription)
         }
+    }
+}
+
+private actor RepositoryQueue {
+    static let shared = RepositoryQueue()
+
+    private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    func exclusively<Output: Sendable>(_ root: String, _ work: @Sendable () async -> Output) async -> Output {
+        await enter(root)
+        let output = await work()
+        leave(root)
+        return output
+    }
+
+    private func enter(_ root: String) async {
+        guard waiting[root] != nil else {
+            waiting[root] = []
+            return
+        }
+        await withCheckedContinuation { waiting[root]?.append($0) }
+    }
+
+    private func leave(_ root: String) {
+        guard let next = waiting[root]?.first else {
+            waiting[root] = nil
+            return
+        }
+        waiting[root]?.removeFirst()
+        next.resume()
     }
 }

@@ -140,31 +140,35 @@ import Testing
         #expect(await GitWorktrees.status(of: gone, environment: systemTools) == nil)
     }
 
-    @Test func removalRespectsUncommittedWorkUnlessForced() async throws {
+    @Test(arguments: [false, true])
+    func removalRespectsUncommittedWorkUnlessForced(staged: Bool) async throws {
         let sandbox = try Sandbox()
         defer { sandbox.remove() }
         let repo = try await makeRepository(sandbox)
+        let staging = staged ? StagedRemovals(directory: sandbox.path("staging")) : nil
         var repository = try #require(await GitWorktrees.repositories(roots: [sandbox.path("projects")], environment: systemTools).first)
         let main = try #require(repository.main)
         let clean = try worktree("app-clean", in: repository)
         let dirty = try worktree("app-dirty", in: repository)
         let gone = try worktree("app-gone", in: repository)
 
-        #expect(!(await GitWorktrees.remove(main, from: repository, force: true, environment: systemTools)).succeeded)
+        #expect(!(await GitWorktrees.remove(main, from: repository, force: true, staging: staging, environment: systemTools)).succeeded)
         #expect(sandbox.exists("projects/app/README.md"))
 
-        let refused = await GitWorktrees.remove(dirty, from: repository, force: false, environment: systemTools)
+        let refused = await GitWorktrees.remove(dirty, from: repository, force: false, staging: staging, environment: systemTools)
         #expect(!refused.succeeded)
         #expect(refused.error?.contains("untracked") == true)
         #expect(sandbox.exists("projects/app-dirty/untracked.txt"))
+        #expect(staging?.pending().isEmpty ?? true)
 
-        #expect((await GitWorktrees.remove(clean, from: repository, force: false, environment: systemTools)).succeeded)
+        #expect((await GitWorktrees.remove(clean, from: repository, force: false, staging: staging, environment: systemTools)).succeeded)
         #expect(!sandbox.exists("projects/app-clean"))
 
-        #expect((await GitWorktrees.remove(dirty, from: repository, force: true, environment: systemTools)).succeeded)
+        #expect((await GitWorktrees.remove(dirty, from: repository, force: true, staging: staging, environment: systemTools)).succeeded)
         #expect(!sandbox.exists("projects/app-dirty"))
 
-        #expect((await GitWorktrees.remove(gone, from: repository, force: false, environment: systemTools)).succeeded)
+        #expect((await GitWorktrees.remove(gone, from: repository, force: false, staging: staging, environment: systemTools)).succeeded)
+        #expect((staging?.pending().count ?? 0) == (staged ? 2 : 0))
 
         repository = try #require(await GitWorktrees.repositories(roots: [sandbox.path("projects")], environment: systemTools).first)
         #expect(repository.linked.isEmpty)
@@ -173,18 +177,111 @@ import Testing
         #expect(Set(branches.stdout.split(separator: "\n").map(String.init)) == ["main", "clean", "dirty", "gone"])
     }
 
-    @Test func lockedWorktreesNeedForce() async throws {
+    @Test(arguments: [false, true])
+    func lockedWorktreesNeedForce(staged: Bool) async throws {
         let sandbox = try Sandbox()
         defer { sandbox.remove() }
         let repo = try await makeRepository(sandbox)
+        let staging = staged ? StagedRemovals(directory: sandbox.path("staging")) : nil
         try await git("worktree", "lock", "--reason", "in use", sandbox.path("projects/app-clean").path, in: repo)
-        let repository = try #require(await GitWorktrees.repositories(roots: [sandbox.path("projects")], environment: systemTools).first)
+        var repository = try #require(await GitWorktrees.repositories(roots: [sandbox.path("projects")], environment: systemTools).first)
         let locked = try worktree("app-clean", in: repository)
 
         #expect(locked.lockReason == "in use")
-        #expect(!(await GitWorktrees.remove(locked, from: repository, force: false, environment: systemTools)).succeeded)
+        #expect(!(await GitWorktrees.remove(locked, from: repository, force: false, staging: staging, environment: systemTools)).succeeded)
         #expect(sandbox.exists("projects/app-clean"))
-        #expect((await GitWorktrees.remove(locked, from: repository, force: true, environment: systemTools)).succeeded)
+        #expect((await GitWorktrees.remove(locked, from: repository, force: true, staging: staging, environment: systemTools)).succeeded)
         #expect(!sandbox.exists("projects/app-clean"))
+        repository = try #require(await GitWorktrees.repositories(roots: [sandbox.path("projects")], environment: systemTools).first)
+        #expect(repository.linked.map(\.name).sorted() == ["app-dirty", "app-gone"])
+    }
+
+    @Test func aStagedRemovalKeepsTheFolderUntilItIsPurged() async throws {
+        let sandbox = try Sandbox()
+        defer { sandbox.remove() }
+        let repo = try await makeRepository(sandbox)
+        try "ignored/\n".write(to: repo.appendingPathComponent(".git/info/exclude"), atomically: true, encoding: .utf8)
+        try sandbox.file("projects/app-clean/ignored/blob.bin", bytes: 4096)
+        let staging = StagedRemovals(directory: sandbox.path("staging"))
+        var repository = try #require(await GitWorktrees.repositories(roots: [sandbox.path("projects")], environment: systemTools).first)
+        let clean = try worktree("app-clean", in: repository)
+
+        #expect((await GitWorktrees.remove(clean, from: repository, force: false, staging: staging, environment: systemTools)).succeeded)
+
+        #expect(!sandbox.exists("projects/app-clean"))
+        repository = try #require(await GitWorktrees.repositories(roots: [sandbox.path("projects")], environment: systemTools).first)
+        #expect(repository.linked.map(\.name).sorted() == ["app-dirty", "app-gone"])
+        let folder = try #require(staging.pending().first)
+        #expect(staging.pending().count == 1)
+        #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("ignored/blob.bin").path))
+        #expect(FileManager.default.fileExists(atPath: folder.appendingPathComponent("README.md").path))
+
+        #expect(await staging.purge(folder) == nil)
+        #expect(staging.pending().isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: staging.directory.path).isEmpty)
+    }
+
+    @Test func worktreesWithSubmodulesAreLeftToGit() async throws {
+        let sandbox = try Sandbox()
+        defer { sandbox.remove() }
+        _ = try await makeRepository(sandbox)
+        let library = try sandbox.directory("library")
+        try await git("init", "--quiet", "--initial-branch=main", in: library)
+        try sandbox.file("library/code.txt", bytes: 16)
+        try await git("add", ".", in: library)
+        try await git("commit", "--quiet", "-m", "initial", in: library)
+        let host = sandbox.path("projects/app-clean")
+        try await git("-c", "protocol.file.allow=always", "submodule", "add", "--quiet", library.path, "vendor", in: host)
+        try await git("commit", "--quiet", "-m", "vendor", in: host)
+        let staging = StagedRemovals(directory: sandbox.path("staging"))
+        let repository = try #require(await GitWorktrees.repositories(roots: [sandbox.path("projects")], environment: systemTools).first)
+        let hosting = try worktree("app-clean", in: repository)
+
+        let refused = await GitWorktrees.remove(hosting, from: repository, force: false, staging: staging, environment: systemTools)
+        #expect(refused.error?.contains("submodules") == true)
+        #expect(sandbox.exists("projects/app-clean/vendor/code.txt"))
+
+        #expect((await GitWorktrees.remove(hosting, from: repository, force: true, staging: staging, environment: systemTools)).succeeded)
+        #expect(!sandbox.exists("projects/app-clean"))
+        #expect(staging.pending().isEmpty)
+    }
+
+    @Test func removalFallsBackToGitWhenStagingIsUnusable() async throws {
+        let sandbox = try Sandbox()
+        defer { sandbox.remove() }
+        _ = try await makeRepository(sandbox)
+        try sandbox.file("staging", bytes: 1)
+        let staging = StagedRemovals(directory: sandbox.path("staging"))
+        var repository = try #require(await GitWorktrees.repositories(roots: [sandbox.path("projects")], environment: systemTools).first)
+        let clean = try worktree("app-clean", in: repository)
+
+        #expect((await GitWorktrees.remove(clean, from: repository, force: false, staging: staging, environment: systemTools)).succeeded)
+
+        #expect(!sandbox.exists("projects/app-clean"))
+        repository = try #require(await GitWorktrees.repositories(roots: [sandbox.path("projects")], environment: systemTools).first)
+        #expect(repository.linked.map(\.name).sorted() == ["app-dirty", "app-gone"])
+    }
+}
+
+@Suite struct StagedRemovalsTests {
+    @Test func purgeReportsAFolderItCannotRemoveAndSkipsUnfinishedMoves() async throws {
+        let sandbox = try Sandbox()
+        defer { sandbox.remove() }
+        let staging = StagedRemovals(directory: sandbox.path("staging"))
+        try sandbox.file("staging/stuck.detached/sealed/file.txt", bytes: 8)
+        try sandbox.directory("staging/unfinished")
+        let sealed = sandbox.path("staging/stuck.detached/sealed").path
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: sealed)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sealed) }
+        let folder = try #require(staging.pending().first)
+
+        #expect(staging.pending().map(\.lastPathComponent) == ["stuck.detached"])
+        #expect(await staging.purge(folder) != nil)
+        #expect(sandbox.exists("staging/stuck.detached/sealed/file.txt"))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sealed)
+        #expect(await staging.purge(folder) == nil)
+        #expect(staging.pending().isEmpty)
+        #expect(sandbox.exists("staging/unfinished"))
     }
 }

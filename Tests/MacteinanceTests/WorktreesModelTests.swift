@@ -126,4 +126,83 @@ private final class MeasureGate: Sendable {
         try await Task.sleep(for: .milliseconds(50))
         #expect(model.sizes == [paths[0]: 5])
     }
+
+    @Test func deletingDetachesEveryCleanWorktreeAndFreesTheSpaceAfterwards() async throws {
+        let sandbox = try Sandbox()
+        defer { sandbox.remove() }
+        let paths = try await linkedWorktrees(in: sandbox, count: 6)
+        try sandbox.file("wt-5/untracked.txt", bytes: 8)
+        let model = WorktreesModel(home: sandbox.url) { _ in 0 }
+        var forgotten: [String] = []
+        var spaceFreed = 0
+        model.onDiskChanged = { forgotten = $0 }
+        model.onSpaceFreed = { spaceFreed += 1 }
+        model.scan()
+        #expect(await eventually { model.hasScanned && !model.isScanning })
+        model.selection = Set(paths)
+
+        model.delete(model.allLinked, force: false)
+
+        #expect(model.isDeleting)
+        #expect(model.deletionsTotal == 6)
+        #expect(await eventually { model.lastRemovedCount != nil })
+        #expect(model.lastRemovedCount == 5)
+        #expect(model.deletionsFinished == 6)
+        #expect(model.deleting.isEmpty)
+        #expect(model.failures.map(\.worktree.path) == [paths[5]])
+        #expect(model.selection == [paths[5]])
+        #expect(forgotten.sorted() == paths.prefix(5).sorted())
+        #expect(paths.prefix(5).allSatisfy { !FileManager.default.fileExists(atPath: $0) })
+        #expect(sandbox.exists("wt-5/untracked.txt"))
+        #expect(await eventually { model.freeing == 0 && spaceFreed == 5 })
+        #expect(model.staging.pending().isEmpty)
+        #expect(model.freeingFailures.isEmpty)
+        #expect(await eventually { !model.isScanning && model.allLinked.map(\.path) == [paths[5]] })
+    }
+
+    @Test func foldersLeftFromAnEarlierRunAreRemovedAndFailuresAreReportedOnce() async throws {
+        let sandbox = try Sandbox()
+        defer { sandbox.remove() }
+        let model = WorktreesModel(home: sandbox.url) { _ in 0 }
+        let staged = ["one", "two", "stuck"].map { model.staging.directory.appendingPathComponent("\($0).detached") }
+        for folder in staged {
+            try FileManager.default.createDirectory(at: folder.appendingPathComponent("nested"), withIntermediateDirectories: true)
+            try Data(count: 8).write(to: folder.appendingPathComponent("nested/file"))
+        }
+        let sealed = staged[2].appendingPathComponent("nested").path
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: sealed)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sealed) }
+
+        model.freeSpace()
+
+        #expect(model.freeing == 3)
+        #expect(await eventually { model.freeing == 0 })
+        #expect(model.staging.pending().map(\.lastPathComponent) == ["stuck.detached"])
+        #expect(model.freeingFailures.count == 1)
+
+        model.freeSpace()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(model.freeing == 0)
+        #expect(model.freeingFailures.count == 1)
+    }
+
+    @Test func deletingManyWorktreesOfOneRepositoryLeavesNoEntryBehind() async throws {
+        let sandbox = try Sandbox()
+        defer { sandbox.remove() }
+        let paths = try await linkedWorktrees(in: sandbox, count: 48)
+        let model = WorktreesModel(home: sandbox.url) { _ in 0 }
+        var detached = 0
+        model.onSpaceFreed = { detached += 1 }
+        model.scan()
+        #expect(await eventually { model.hasScanned && !model.isScanning })
+
+        model.delete(model.allLinked, force: false)
+
+        #expect(await eventually { model.lastRemovedCount != nil })
+        #expect(model.lastRemovedCount == paths.count)
+        #expect(model.failures.isEmpty)
+        #expect(await eventually { model.freeing == 0 && detached == paths.count })
+        let listed = try await Shell.run("/usr/bin/git", ["-C", sandbox.path("app").path, "worktree", "list", "--porcelain"])
+        #expect(listed.stdout.split(separator: "\n").filter { $0.hasPrefix("worktree ") }.count == 1)
+    }
 }

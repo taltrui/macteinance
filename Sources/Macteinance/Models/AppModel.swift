@@ -62,6 +62,7 @@ final class AppModel {
         disk.onTreeChanged = { [weak self] in self?.worktrees.resolveSizes() }
         cleanup.onDiskChanged = { [weak self] in self?.diskChanged(removing: $0) }
         worktrees.onDiskChanged = { [weak self] in self?.diskChanged(removing: $0) }
+        worktrees.onSpaceFreed = { [weak self] in self?.refreshVolume() }
         worktrees.knownSize = { [weak self] in self?.disk.knownSize(ofPath: $0) ?? .unknown }
     }
 
@@ -73,6 +74,7 @@ final class AppModel {
         cleanup.scan()
         updates.checkAll()
         worktrees.scan()
+        worktrees.freeSpace()
     }
 
     func refresh() {

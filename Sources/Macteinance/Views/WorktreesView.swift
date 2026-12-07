@@ -97,12 +97,29 @@ struct WorktreesView: View {
         isConfirming = !targets.isEmpty
     }
 
+    private var deletionProgress: String {
+        worktrees.deletionsTotal == 1
+            ? "Deleting 1 worktree"
+            : "Deleting \(worktrees.deletionsTotal) worktrees, \(worktrees.deletionsFinished) done"
+    }
+
+    private var freeingMessage: String {
+        let subject = worktrees.freeing == 1 ? "1 deleted worktree is" : "\(worktrees.freeing) deleted worktrees are"
+        return "\(subject) still being removed from disk in the background."
+    }
+
     @ViewBuilder private var resultBanners: some View {
-        if worktrees.lastRemovedCount != nil || !worktrees.failures.isEmpty {
+        let removed = worktrees.lastRemovedCount ?? 0
+        if removed > 0 || worktrees.freeing > 0 || !worktrees.failures.isEmpty || !worktrees.freeingFailures.isEmpty {
             VStack(spacing: 8) {
-                if let removed = worktrees.lastRemovedCount, removed > 0 {
+                if removed > 0 {
                     Banner(symbol: "checkmark.circle.fill", tint: .green, title: "Deleted \(noun(removed))") {
                         Button("Dismiss") { worktrees.dismissResult() }
+                    }
+                }
+                if worktrees.freeing > 0 {
+                    Banner(symbol: "hourglass", tint: .blue, title: "Freeing disk space", message: freeingMessage) {
+                        ProgressView().controlSize(.small)
                     }
                 }
                 if !worktrees.failures.isEmpty {
@@ -115,6 +132,17 @@ struct WorktreesView: View {
                             .joined(separator: "\n")
                     ) {
                         Button("Dismiss") { worktrees.dismissResult() }
+                    }
+                }
+                if !worktrees.freeingFailures.isEmpty {
+                    Banner(
+                        symbol: "exclamationmark.triangle.fill",
+                        tint: .orange,
+                        title: "\(noun(worktrees.freeingFailures.count)) could not be fully removed from disk",
+                        message: worktrees.freeingFailures.prefix(4).joined(separator: "\n")
+                    ) {
+                        Button("Show in Finder") { worktrees.revealStagedFolders() }
+                        Button("Dismiss") { worktrees.dismissFreeingFailures() }
                     }
                 }
             }
@@ -210,7 +238,7 @@ struct WorktreesView: View {
                 .lineLimit(1)
             }
             Spacer(minLength: 12)
-            if worktrees.deletingPath == worktree.path {
+            if worktrees.deleting.contains(worktree.path) {
                 ProgressView().controlSize(.small)
             }
             Text(status?.lastCommit?.formatted(.relative(presentation: .named)) ?? "")
@@ -254,7 +282,7 @@ struct WorktreesView: View {
         HStack(spacing: 12) {
             if worktrees.isDeleting {
                 ProgressView().controlSize(.small)
-                Text("Deleting \((worktrees.deletingPath ?? "") .abbreviatingHome)")
+                Text(deletionProgress)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
