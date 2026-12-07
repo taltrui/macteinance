@@ -1,5 +1,7 @@
 # Macteinance
 
+## This app is a fully AI-coded app which I created to experiment with harnesses/skills/models/etc. You can use it (I do) but I won't take any kind of responsibility for it
+
 A small, fully local macOS app for keeping a Mac tidy.
 
 <p>
